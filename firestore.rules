@@ -1,0 +1,176 @@
+rules_version = '2';
+
+// Anything not explicitly allowed below is denied.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Identity helpers ----------
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Keep the address in sync with ADMIN_EMAIL in src/rbac/roles.ts.
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.email == 'mrsahargames0@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isSeller() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'seller';
+    }
+
+    function canSell() {
+      return isAdmin() || isSeller();
+    }
+
+    function isText(value, lo, hi) {
+      return value is string && value.size() >= lo && value.size() <= hi;
+    }
+
+    function changedOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+
+    // ---------- users/{uid} ----------
+
+    function validProfile(data) {
+      return data.email == request.auth.token.email
+        && isText(data.displayName, 0, 200)
+        && isText(data.photoURL, 0, 2000);
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+
+      // Self-registration: always 'client', except the one admin address.
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['email', 'displayName', 'photoURL', 'role', 'createdAt'])
+        && request.resource.data.keys().hasAll(['email', 'displayName', 'photoURL', 'role', 'createdAt'])
+        && validProfile(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && ((isAdmin() && request.resource.data.role == 'admin')
+          || (!isAdmin() && request.resource.data.role == 'client'));
+
+      allow update: if
+        // Owners may refresh profile fields. 'role' is not in the list.
+        (signedIn() && request.auth.uid == uid
+          && changedOnly(['email', 'displayName', 'photoURL'])
+          && validProfile(request.resource.data))
+        // The admin may repair their own record.
+        || (isAdmin() && request.auth.uid == uid
+          && changedOnly(['email', 'displayName', 'photoURL', 'role'])
+          && validProfile(request.resource.data)
+          && request.resource.data.role == 'admin')
+        // The only role change for other accounts: client -> seller, by the admin.
+        || (isAdmin() && request.auth.uid != uid
+          && changedOnly(['role'])
+          && resource.data.role == 'client'
+          && request.resource.data.role == 'seller');
+
+      allow delete: if false;
+    }
+
+    // ---------- productOverrides/{productId} ----------
+
+    function validOverride(data) {
+      return data.keys().hasOnly(['title', 'price', 'stock', 'hidden', 'updatedAt', 'updatedBy'])
+        && data.keys().hasAll(['hidden', 'updatedAt', 'updatedBy'])
+        && data.hidden is bool
+        && data.updatedAt == request.time
+        && data.updatedBy == request.auth.uid
+        && (!('title' in data) || isText(data.title, 1, 200))
+        && (!('price' in data) || (data.price is number && data.price > 0 && data.price <= 1000000))
+        && (!('stock' in data) || (data.stock is int && data.stock >= 0 && data.stock <= 1000000));
+    }
+
+    match /productOverrides/{productId} {
+      // Public: shoppers need overrides to see correct prices and visibility.
+      allow read: if true;
+      allow create, update: if isAdmin() && validOverride(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // ---------- sellerProducts/{productId} ----------
+
+    function validListing(data) {
+      return data.keys().hasOnly(['title', 'price', 'category', 'stock', 'description', 'imageUrl',
+                                  'sellerId', 'origin', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['title', 'price', 'category', 'stock', 'description', 'imageUrl',
+                               'sellerId', 'origin', 'createdAt', 'updatedAt'])
+        && isText(data.title, 3, 120)
+        && data.price is number && data.price > 0 && data.price <= 1000000
+        && isText(data.category, 2, 40)
+        && data.stock is int && data.stock >= 0 && data.stock <= 1000000
+        && isText(data.description, 10, 2000)
+        && isText(data.imageUrl, 9, 2000) && data.imageUrl.matches('https://.+')
+        && data.updatedAt == request.time;
+    }
+
+    match /sellerProducts/{productId} {
+      allow read: if true;
+
+      allow create: if canSell()
+        && validListing(request.resource.data)
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        // Only the admin can publish under the "Store" badge.
+        && (request.resource.data.origin == 'seller'
+          || (request.resource.data.origin == 'store' && isAdmin()));
+
+      allow update: if canSell()
+        && resource.data.sellerId == request.auth.uid
+        && validListing(request.resource.data)
+        // Ownership, origin and creation time are immutable.
+        && request.resource.data.sellerId == resource.data.sellerId
+        && request.resource.data.origin == resource.data.origin
+        && request.resource.data.createdAt == resource.data.createdAt;
+
+      allow delete: if canSell() && resource.data.sellerId == request.auth.uid;
+    }
+
+    // ---------- orders/{orderId} ----------
+
+    function validShipping(data) {
+      return data.keys().hasOnly(['fullName', 'email', 'address', 'city', 'postalCode', 'country'])
+        && data.keys().hasAll(['fullName', 'email', 'address', 'city', 'postalCode', 'country'])
+        && isText(data.fullName, 2, 100)
+        && isText(data.email, 3, 200)
+        && isText(data.address, 5, 200)
+        && isText(data.city, 2, 100)
+        && isText(data.postalCode, 3, 12)
+        && isText(data.country, 2, 60);
+    }
+
+    function validOrder(data) {
+      return data.keys().hasOnly(['buyerId', 'items', 'total', 'currency', 'status',
+                                  'shipping', 'paymentMethod', 'createdAt'])
+        && data.keys().hasAll(['buyerId', 'items', 'total', 'currency', 'status',
+                               'shipping', 'paymentMethod', 'createdAt'])
+        && data.buyerId == request.auth.uid
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50
+        && data.total is number && data.total > 0
+        && data.currency == 'USD'
+        && data.status == 'PAID_DEMO'
+        && data.paymentMethod in ['demo_card', 'demo_wallet', 'demo_cod']
+        && data.shipping is map && validShipping(data.shipping)
+        && data.createdAt == request.time;
+    }
+
+    match /orders/{orderId} {
+      // 'resource == null' lets checkout ask whether its own order id exists yet.
+      allow get: if signedIn()
+        && (resource == null || resource.data.buyerId == request.auth.uid || isAdmin());
+      allow list: if signedIn()
+        && (resource.data.buyerId == request.auth.uid || isAdmin());
+      allow create: if signedIn() && validOrder(request.resource.data);
+      // Orders are immutable.
+      allow update, delete: if false;
+    }
+  }
+}
